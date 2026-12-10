@@ -31,16 +31,16 @@ const (
 )
 
 type Server interface {
-	// Sets the proxy as the next hop.
-	Hop(p Proxy) error
 	// ID returns the ID of the server.
 	ID() string
 	// Start starts the server.
 	Start() error
 	// Type returns the type of the server.
 	Type() string
-	// Addr returns the address of the server.
+	// Addr returns the remote address of the server.
 	GetAddr() string
+	// LocalAddr returns the local address of the listener.
+	GetLocalAddr() string
 	// Status returns the status of the server.
 	Status() int32
 	// Stop stops the server.
@@ -67,12 +67,16 @@ type Services interface {
 type ServerSummary struct {
 	// http1, socks5, etc.
 	Type string
-	// Server ID.
+	// Server (listener) ID.
 	SID string
 	// Proxy ID (hop) that handled egress, if any.
 	PID string
 	// Connection id
 	CID string
+	// Source HosrOrIP:Port.
+	Source string
+	// Remote HostOrIP:Port.
+	Target string
 	// Total uploaded (bytes).
 	Tx int64
 	// Total downloaded (bytes).
@@ -86,7 +90,7 @@ type ServerSummary struct {
 // ServerListener receives Server events.
 type ServerListener interface {
 	// SvcRoute decides how to forward an incoming connection over service (sid).
-	SvcRoute(sid, pid, network, sipport, dipport string) *Tab
+	SvcRoute(sid, pid, cid, network, sipport, dipport string) *Tab
 	// OnSvcComplete reports summary after a connection closes.
 	OnSvcComplete(*ServerSummary)
 }
