@@ -348,7 +348,7 @@ jobs:
   attestation:
     name: 🪪 Artifact attestations
     needs: build
-    if: ${{ needs.build.result == 'success' && needs.build.outputs.artifact-subjects != '' && needs.build.outputs.publish == 'true' }}
+    if: ${{ github.repository_owner == 'celzero' && needs.build.result == 'success' && needs.build.outputs.artifact-subjects != '' && needs.build.outputs.publish == 'true' }}
     uses: ./.github/workflows/provenance.yml
     with:
       subjects: ${{ needs.build.outputs.artifact-subjects }}
@@ -359,7 +359,7 @@ jobs:
     needs:
       - build
       - attestation
-    if: ${{ needs.build.result == 'success' && needs.attestation.result == 'success' && needs.build.outputs.publish == 'true' }}
+    if: ${{ github.repository_owner == 'celzero' && needs.build.result == 'success' && needs.attestation.result == 'success' && needs.build.outputs.publish == 'true' }}
     uses: ./.github/workflows/publish.yml
     with:
       run_id: ${{ github.run_id }}
