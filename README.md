@@ -114,3 +114,8 @@ If needed, you can extract the jni files into `build/android/jni` with:
 ```bash
 unzip build/android/tun2socks.aar 'jni/*' -d build/android
 ```
+
+## Developers & Co-Developers
+
+- **Developer:** Varun Agarwal ([@varunagarwal-pro](https://github.com/varunagarwal-pro))
+- **Co-Developers:** Gemini, Claude, GitHub Copilot
