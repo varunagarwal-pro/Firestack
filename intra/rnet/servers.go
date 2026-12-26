@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 
@@ -21,7 +22,8 @@ import (
 )
 
 const (
-	smmchSize = 256 // some comfortably high number
+	smmchSize                = 256 // some comfortably high number
+	refreshCooldownThreshold = 2500 * time.Millisecond
 )
 
 const (
@@ -39,17 +41,18 @@ const (
 )
 
 var (
-	errNoServer    = errors.New("svc: no such server")
-	errNilServer   = errors.New("svc: nil server")
-	errSvcRunning  = errors.New("svc: service is running")
-	errNotUdp      = errors.New("svc: not udp conn")
-	errNotTcp      = errors.New("svc: not tcp conn")
-	errNoAddr      = errors.New("svc: no address")
-	errServerEnd   = errors.New("svc: server stopped")
-	errProxyEnd    = errors.New("svc: proxy stopped")
-	errProxyPaused = errors.New("svc: proxy paused")
-	errNotProxy    = errors.New("svc: not a proxy")
-	errBlocked     = errors.New("svc: blocked")
+	errNoServer          = errors.New("svc: no such server")
+	errNilServer         = errors.New("svc: nil server")
+	errSvcRunning        = errors.New("svc: cannot restart; service running or ended")
+	errNoAddr            = errors.New("svc: no address")
+	errServerEnd         = errors.New("svc: server stopped")
+	errProxyEnd          = errors.New("svc: proxy stopped")
+	errProxyPaused       = errors.New("svc: proxy paused")
+	errNotProxy          = errors.New("svc: not a proxy")
+	errBlocked           = errors.New("svc: blocked")
+	errInvalidAuth       = errors.New("svc: invalid auth credentials")
+	errInvalidTLSCert    = errors.New("svc: invalid tls certificate")
+	errRecentlyRefreshed = errors.New("svc: recently refreshed")
 
 	udptimeoutsec = 5 * 60                    // 5m
 	tcptimeoutsec = (2 * 60 * 60) + (40 * 60) // 2h40m
@@ -57,7 +60,10 @@ var (
 
 // todo: github.com/txthinking/brook/blob/master/pac.go
 
-type Server x.Server
+type Server interface {
+	x.Server
+	Hop(*core.WeakRef[ipn.Proxy]) error
+}
 
 type Services x.Services
 
@@ -95,9 +101,11 @@ func NewServices(pctx context.Context, proxies ipn.Proxies, ctl protect.Controll
 	return svc
 }
 
-func (s *services) AddServer(typ, id, url string) (svc x.Server, err error) {
+func (s *services) AddServer(typ, id, url string) (x.Server, error) {
 	s.RemoveServer(id)
 
+	var svc Server
+	var err error
 	switch typ {
 	case SVCSOCKS5, PXSOCKS5:
 		svc, err = newSocks5Server(id, url, s.ctl, s.listener, s.queueSummary)
@@ -117,23 +125,27 @@ func (s *services) AddServer(typ, id, url string) (svc x.Server, err error) {
 	}
 
 	s.Lock()
+	old := s.servers[id]
 	s.servers[id] = svc
 	s.Unlock()
+	if old != nil {
+		_ = old.Stop()
+	}
 
-	// if the server has a namesake proxy, bridge them
-	err = s.Bridge(id, id)
+	log.I("svc: add: %s > %s", id, svc.GetAddr())
 
-	log.I("svc: add: %s > %s; err? %v", id, url, err)
-
-	return svc, err
+	return svc, nil
 }
 
 func (s *services) Bridge(serverid, proxyid string) (err error) {
-	svc, err := s.GetServer(serverid)
-
+	server, err := s.GetServer(serverid)
 	if err != nil {
 		log.W("svc: bridge: no server %s; err? %v", serverid, err)
 		return
+	}
+	svc, ok := server.(Server)
+	if !ok {
+		return errNotProxy
 	}
 	// remove existing bridge, if any
 	if len(proxyid) <= 0 {
@@ -142,16 +154,26 @@ func (s *services) Bridge(serverid, proxyid string) (err error) {
 		return
 	}
 
-	px, err := s.proxies.ProxyFor(proxyid)
+	if s.proxies == nil || core.IsNil(s.proxies) {
+		return errNotProxy
+	}
+	ref, err := s.proxies.ProxyRef("svc.bridge."+serverid, proxyid)
 	if err != nil {
-		log.W("svc: bridge: no proxy %s for %s; err? %v", proxyid, serverid, err)
+		log.W("svc: bridge: no proxy ref %s for %s; err? %v", proxyid, serverid, err)
 		return
 	}
+	if ref == nil {
+		return errNotProxy
+	}
+	px, valid := ref.Get()
+	if !valid || px == nil || core.IsNil(px) {
+		return errNotProxy
+	}
 
-	svcstr := fmt.Sprintf("%s/%s [%d] at %s", serverid, svc.Type(), svc.Status(), svc.GetAddr())
-	pxstr := fmt.Sprintf("%s/%s [%d] at %s", proxyid, px.Type(), px.Status(), px.GetAddr())
+	svcstr := fmt.Sprintf("%s/%s (%d) at %s", serverid, svc.Type(), svc.Status(), svc.GetLocalAddr())
+	pxstr := fmt.Sprintf("%s/%s (%d) at %s", proxyid, px.Type(), px.Status(), px.GetAddr())
 
-	err = svc.Hop(px)
+	err = svc.Hop(ref)
 
 	log.I("svc: bridge: %s with %s; hop err? %v", svcstr, pxstr, err)
 
@@ -159,9 +181,15 @@ func (s *services) Bridge(serverid, proxyid string) (err error) {
 }
 
 func (s *services) RemoveServer(id string) bool {
-	if svc, err := s.GetServer(id); err == nil {
-		_ = svc.Stop()
+	s.Lock()
+	svc, ok := s.servers[id]
+	if ok {
 		delete(s.servers, id)
+	}
+	s.Unlock()
+
+	if ok {
+		_ = svc.Stop()
 		return true
 	}
 	return false
@@ -179,21 +207,23 @@ func (s *services) GetServer(id string) (x.Server, error) {
 
 func (s *services) stopServers() {
 	s.Lock()
-	defer s.Unlock()
+	servers := s.servers
+	s.servers = make(map[string]Server)
+	s.Unlock()
 
-	n := len(s.servers)
-	for _, svc := range s.servers {
+	for _, svc := range servers {
 		_ = svc.Stop()
 	}
-	log.I("svc: stopped servers: %d", n)
+	log.I("svc: stopped servers: %d", len(servers))
 }
 
 func (s *services) RefreshServers() string {
-	s.Lock()
-	defer s.Unlock()
+	s.RLock()
+	servers := maps.Values(s.servers)
+	s.RUnlock()
 
 	var csv string
-	for _, svc := range s.servers {
+	for svc := range servers {
 		sid := svc.ID()
 		if err := svc.Refresh(); err != nil {
 			log.W("svc: refresh %s; err: %v", sid, err)
@@ -210,10 +240,6 @@ func (s *services) RefreshServers() string {
 
 func (s *services) RemoveAll() {
 	s.stopServers()
-
-	s.Lock()
-	clear(s.servers)
-	s.Unlock()
 }
 
 // queueSummary queues a server summary to be sent to the listener; thread-safe.
